@@ -4,6 +4,8 @@
 //! Prefer parameterized queries where possible. Do not escape
 //! parameters in a parameterized query.
 
+use std::fmt::{self, Write};
+
 #[cfg(test)]
 mod test;
 
@@ -22,6 +24,12 @@ pub fn escape_identifier(input: &str) -> String {
     escape_internal(input, true)
 }
 
+/// Like [`escape_literal`], but appends to `output` instead of allocating a
+/// new `String`.
+pub fn escape_literal_into<W: Write>(input: &str, output: &mut W) -> fmt::Result {
+    escape_internal_into(input, false, output)
+}
+
 // Translation of PostgreSQL libpq's PQescapeInternal(). Does not
 // require a connection because input string is known to be valid
 // UTF-8.
@@ -36,7 +44,6 @@ fn escape_internal(input: &str, as_ident: bool) -> String {
     let mut num_quotes = 0;
     let quote_char = if as_ident { '"' } else { '\'' };
 
-    // Scan the string for characters that must be escaped.
     for ch in input.chars() {
         if ch == quote_char {
             num_quotes += 1;
@@ -52,6 +59,24 @@ fn escape_internal(input: &str, as_ident: bool) -> String {
     }
 
     let mut output = String::with_capacity(result_size);
+    // Writing to a String is infallible.
+    let _ = escape_internal_into(input, as_ident, &mut output);
+    output
+}
+
+fn escape_internal_into<W: Write>(input: &str, as_ident: bool, output: &mut W) -> fmt::Result {
+    let mut num_backslashes = 0;
+    let mut num_quotes = 0;
+    let quote_char = if as_ident { '"' } else { '\'' };
+
+    // Scan the string for characters that must be escaped.
+    for ch in input.chars() {
+        if ch == quote_char {
+            num_quotes += 1;
+        } else if ch == '\\' {
+            num_backslashes += 1;
+        }
+    }
 
     // If we are escaping a literal that contains backslashes, we use
     // the escape string syntax so that the result is correct under
@@ -60,12 +85,12 @@ fn escape_internal(input: &str, as_ident: bool) -> String {
     // that the result might be interpolated immediately following an
     // identifier.
     if !as_ident && num_backslashes > 0 {
-        output.push(' ');
-        output.push('E');
+        output.write_char(' ')?;
+        output.write_char('E')?;
     }
 
     // Opening quote.
-    output.push(quote_char);
+    output.write_char(quote_char)?;
 
     // Use fast path if possible.
     //
@@ -77,17 +102,15 @@ fn escape_internal(input: &str, as_ident: bool) -> String {
     // If not, we must rescan the input and process each character
     // individually.
     if num_quotes == 0 && (num_backslashes == 0 || as_ident) {
-        output.push_str(input);
+        output.write_str(input)?;
     } else {
         for ch in input.chars() {
             if ch == quote_char || (!as_ident && ch == '\\') {
-                output.push(ch);
+                output.write_char(ch)?;
             }
-            output.push(ch);
+            output.write_char(ch)?;
         }
     }
 
-    output.push(quote_char);
-
-    output
+    output.write_char(quote_char)
 }
