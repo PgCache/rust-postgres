@@ -12,6 +12,7 @@ use postgres_protocol::message::frontend::CopyData;
 use std::marker::{PhantomData, PhantomPinned};
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use tokio_util::sync::PollSender;
 
 /// The state machine of CopyBothReceiver
 ///
@@ -69,8 +70,11 @@ pub struct CopyBothReceiver {
     responses: Responses,
     /// Receiver of frontend messages sent by the user using <CopyBothDuplex as Sink>
     sink_receiver: mpsc::Receiver<FrontendMessage>,
-    /// Sender of CopyData contents to be consumed by the user using <CopyBothDuplex as Stream>
-    stream_sender: mpsc::Sender<Result<Message, Error>>,
+    /// Sender of CopyData contents to be consumed by the user using
+    /// <CopyBothDuplex as Stream>. tokio mpsc via `PollSender`: this hop
+    /// forwards every replication frame, and futures_channel would allocate a
+    /// queue node per send.
+    stream_sender: PollSender<Result<Message, Error>>,
     /// The current state of the subprotocol
     state: CopyBothState,
     /// Holds a buffered message until we are ready to send it to the user's stream
@@ -81,7 +85,7 @@ impl CopyBothReceiver {
     pub(crate) fn new(
         responses: Responses,
         sink_receiver: mpsc::Receiver<FrontendMessage>,
-        stream_sender: mpsc::Sender<Result<Message, Error>>,
+        stream_sender: PollSender<Result<Message, Error>>,
     ) -> CopyBothReceiver {
         CopyBothReceiver {
             responses,
@@ -108,11 +112,12 @@ impl CopyBothReceiver {
             // Deliver the buffered message (if any) to the user to ensure we can potentially
             // buffer a new one in response to a server message
             if let Some(message) = self.buffered_message.take() {
-                match self.stream_sender.poll_ready(cx) {
-                    Poll::Ready(_) => {
-                        // If the receiver has hung up we'll just drop the message
-                        let _ = self.stream_sender.start_send(message);
+                match self.stream_sender.poll_reserve(cx) {
+                    Poll::Ready(Ok(())) => {
+                        let _ = self.stream_sender.send_item(message);
                     }
+                    // The receiver has hung up: just drop the message
+                    Poll::Ready(Err(_)) => {}
                     Poll::Pending => {
                         // Stash the message and try again later
                         self.buffered_message = Some(message);
@@ -147,7 +152,7 @@ impl CopyBothReceiver {
                     match self.state {
                         CopyNone => self.state = CopyComplete,
                         CopyComplete => {
-                            self.stream_sender.close_channel();
+                            self.stream_sender.close();
                             self.sink_receiver.close();
                             self.state = CommandComplete;
                         }
@@ -168,7 +173,7 @@ impl CopyBothReceiver {
                 Some(Ok(Message::ReadyForQuery(_))) => match self.state {
                     CommandComplete => {
                         self.sink_receiver.close();
-                        self.stream_sender.close_channel();
+                        self.stream_sender.close();
                     }
                     _ => self.unexpected_message(),
                 },
@@ -254,8 +259,7 @@ pin_project! {
     pub struct CopyBothDuplex<T> {
         #[pin]
         sink_sender: mpsc::Sender<FrontendMessage>,
-        #[pin]
-        stream_receiver: mpsc::Receiver<Result<Message, Error>>,
+        stream_receiver: tokio::sync::mpsc::Receiver<Result<Message, Error>>,
         buf: BytesMut,
         #[pin]
         _p: PhantomPinned,
@@ -267,7 +271,7 @@ impl<T> Stream for CopyBothDuplex<T> {
     type Item = Result<Bytes, Error>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Poll::Ready(match ready!(self.project().stream_receiver.poll_next(cx)) {
+        Poll::Ready(match ready!(self.project().stream_receiver.poll_recv(cx)) {
             Some(Ok(Message::CopyData(body))) => Some(Ok(body.into_bytes())),
             Some(Ok(_)) => Some(Err(Error::unexpected_message())),
             Some(Err(err)) => Some(Err(err)),
@@ -356,7 +360,7 @@ where
         .await
         .map_err(|_| Error::closed())?;
 
-    match handles.stream_receiver.next().await.transpose()? {
+    match handles.stream_receiver.recv().await.transpose()? {
         Some(Message::CopyBothResponse(_)) => {}
         _ => return Err(Error::unexpected_message()),
     }

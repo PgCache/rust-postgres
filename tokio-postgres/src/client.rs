@@ -40,6 +40,7 @@ use std::task::{ready, Context, Poll};
 #[cfg(feature = "runtime")]
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_util::sync::PollSender;
 
 pub struct Responses {
     receiver: mpsc::Receiver<BackendMessages>,
@@ -47,7 +48,10 @@ pub struct Responses {
 }
 
 pub struct CopyBothHandles {
-    pub(crate) stream_receiver: mpsc::Receiver<Result<Message, Error>>,
+    // tokio mpsc (not futures_channel): the server->client hop forwards every
+    // replication frame individually, and futures_channel heap-allocates a
+    // queue node per send while tokio's channel reuses block storage.
+    pub(crate) stream_receiver: tokio::sync::mpsc::Receiver<Result<Message, Error>>,
     pub(crate) sink_sender: mpsc::Sender<FrontendMessage>,
 }
 
@@ -127,7 +131,7 @@ impl InnerClient {
 
     pub fn start_copy_both(&self) -> Result<CopyBothHandles, Error> {
         let (sender, receiver) = mpsc::channel(16);
-        let (stream_sender, stream_receiver) = mpsc::channel(16);
+        let (stream_sender, stream_receiver) = tokio::sync::mpsc::channel(16);
         let (sink_sender, sink_receiver) = mpsc::channel(16);
 
         let responses = Responses {
@@ -137,7 +141,7 @@ impl InnerClient {
         let messages = RequestMessages::CopyBoth(CopyBothReceiver::new(
             responses,
             sink_receiver,
-            stream_sender,
+            PollSender::new(stream_sender),
         ));
 
         let request = Request { messages, sender };
