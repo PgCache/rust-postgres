@@ -377,6 +377,12 @@ impl Tuple {
     pub fn tuple_data(&self) -> &[TupleData] {
         &self.0
     }
+
+    #[inline]
+    /// Consume the tuple, returning its column data.
+    pub fn into_data(self) -> Vec<TupleData> {
+        self.0
+    }
 }
 
 impl Tuple {
@@ -706,6 +712,12 @@ impl InsertBody {
     pub fn tuple(&self) -> &Tuple {
         &self.tuple
     }
+
+    #[inline]
+    /// Consume the body, returning the inserted tuple.
+    pub fn into_tuple(self) -> Tuple {
+        self.tuple
+    }
 }
 
 /// An UPDATE statement
@@ -743,6 +755,12 @@ impl UpdateBody {
     pub fn new_tuple(&self) -> &Tuple {
         &self.new_tuple
     }
+
+    #[inline]
+    /// Consume the body, returning `(key_tuple, old_tuple, new_tuple)`.
+    pub fn into_tuples(self) -> (Option<Tuple>, Option<Tuple>, Tuple) {
+        (self.key_tuple, self.old_tuple, self.new_tuple)
+    }
 }
 
 /// A DELETE statement
@@ -772,6 +790,12 @@ impl DeleteBody {
     /// set to FULL.
     pub fn old_tuple(&self) -> Option<&Tuple> {
         self.old_tuple.as_ref()
+    }
+
+    #[inline]
+    /// Consume the body, returning `(key_tuple, old_tuple)`.
+    pub fn into_tuples(self) -> (Option<Tuple>, Option<Tuple>) {
+        (self.key_tuple, self.old_tuple)
     }
 }
 
