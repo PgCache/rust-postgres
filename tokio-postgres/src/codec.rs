@@ -31,6 +31,12 @@ impl FallibleIterator for BackendMessages {
     type Error = io::Error;
 
     fn next(&mut self) -> io::Result<Option<backend::Message>> {
+        // The chunk holds whole messages, so an empty one is the end; asking
+        // `parse` would make it `reserve` on storage the frozen messages
+        // still share, which allocates a fresh read-buffer-sized block.
+        if self.0.is_empty() {
+            return Ok(None);
+        }
         backend::Message::parse(&mut self.0)
     }
 }
